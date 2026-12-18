@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ASCII Lily Bouquet</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; background: #000; overflow: hidden; }
+
+    #ascii { display: block; width: 100vw; height: 100vh; cursor: pointer; }
+
+    /* Efecto CRT: líneas horizontales sutiles encima del canvas */
+    .scanlines {
+      position: fixed; inset: 0; pointer-events: none;
+      background: repeating-linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0) 0px, rgba(0, 0, 0, 0) 2px, rgba(0, 0, 0, 0.3) 3px
+      );
+    }
+
+    .message {
+      position: fixed; left: 0; right: 0; top: 2vh;
+      text-align: center; color: #f3ead2; pointer-events: none;
+      font: italic 400 clamp(18px, 3.2vw, 34px) Georgia, "Times New Roman", serif;
+      text-shadow: 0 0 12px rgba(255, 220, 180, 0.35);
+      opacity: 0; transition: opacity 1.5s ease;
+    }
+    .message.visible { opacity: 1; }
+  </style>
+</head>
+<body>
+  <canvas id="ascii" aria-label="Ramo de lirios dibujado con caracteres ASCII"></canvas>
+  <div class="scanlines"></div>
+  <p class="message" id="message"></p>
+
+<script>
+'use strict';
+
+/* =========================================================================
+ * IDEA GENERAL
+ * 1. Dibujamos el ramo con formas normales (canvas 2D) en un canvas OCULTO
+ *    y pequeño, donde 1 píxel = 1 celda de texto.
+ * 2. Leemos esos píxeles y convertimos cada uno en un carácter:
+ *    más brillo -> carácter más "lleno" (@, #, %), menos brillo -> . : -
+ * 3. Pintamos esos caracteres con su color en el canvas visible.
+ * ========================================================================= */
+
+/* ===== 1. Configuración ===== */
+const CONFIG = {
+  charRamp: ' .:-=+*#%@',    // de vacío a lleno
+  fps: 30,
+  stemGrowSeconds: 1.6,      // duración de la animación de tallos
+  bloomSeconds: 1.1,         // duración de la apertura de cada flor
+  swayAmount: 0.05,          // cuánto se mecen las flores (radianes)
+  starDensity: 0.004,        // proporción de celdas con estrella
+  flickerChance: 0.08,       // probabilidad de que un carácter "parpadee"
+  colorBoost: 1.35,
+  heart: {
+    rgb: [255, 95, 150],  // rosa-rojo del corazón
+    layers: 16,           // capas apiladas = bordes difuminados
+    brightness: 0.75,     // qué tan visible es (0..1), queda detrás del ramo
+    maxLevel: 6,          // nunca usa los caracteres más densos
+  },          // el texto se ve más oscuro que un relleno sólido
+};
+
+/* ===== 2. Paletas de color (oscuro = centro, claro = punta del pétalo) ===== */
+const PALETTES = {
+  red:     { dark: '#8e1418', base: '#d8262b', light: '#ff7a66', spots: true },
+  pink:    { dark: '#7e1e72', base: '#c63fb0', light: '#f39ae6', spots: true },
+  magenta: { dark: '#6e1640', base: '#a8205f', light: '#e0559a', spots: false },
+  yellow:  { dark: '#a88418', base: '#e8c83a', light: '#fff3a0', spots: false },
+  white:   { dark: '#b3a690', base: '#e9e4d8', light: '#ffffff', spots: false },
+  cream:   { dark: '#a8926a', base: '#e8d9b5', light: '#fff8e6', spots: false },
+  peach:   { dark: '#b86234', base: '#f0a77c', light: '#ffd9bf', spots: true },
+};
+
+const STEM_GREENS = ['#2f6e2c', '#3f8f3a', '#5bb04a', '#4a9a3f'];
+
+/* ===== 3. Diseño del ramo =====
+ * Coordenadas normalizadas: x de -0.5 a 0.5, y negativo = arriba del amarre.
+ * size es relativo al tamaño total del ramo. Se dibujan en este orden
+ * (las primeras quedan atrás). */
+const TIE_POINT = { x: 0, y: 0.44 };  // donde se juntan los tallos (abajo, forma de V)
+const STEM_END_Y = 0.44;              // final de los tallos
+const TOP_Y = -1.02;                 // punto más alto del ramo
+
+const FLOWERS = [
+  { x:  0.02, y: -0.86, size: 0.15, color: 'peach',   rotation:  0.3, tilt: 0.85 },
+  { x: -0.16, y: -0.68, size: 0.22, color: 'cream',   rotation: -0.2, tilt: 0.90 },
+  { x:  0.23, y: -0.62, size: 0.20, color: 'yellow',  rotation:  0.5, tilt: 0.90 },
+  { x: -0.31, y: -0.40, size: 0.18, color: 'yellow',  rotation: -0.4, tilt: 0.85 },
+  { x:  0.31, y: -0.34, size: 0.19, color: 'magenta', rotation:  0.2, tilt: 0.90 },
+  { x:  0.03, y: -0.50, size: 0.27, color: 'red',     rotation:  0.15, tilt: 0.95 },
+  { x: -0.32, y: -0.08, size: 0.16, color: 'yellow',  rotation:  0.6, tilt: 0.85 },
+  { x:  0.30, y:  0.00, size: 0.18, color: 'red',     rotation: -0.3, tilt: 0.85 },
+  { x: -0.13, y: -0.24, size: 0.23, color: 'pink',    rotation: -0.35, tilt: 0.95 },
+  { x:  0.14, y: -0.18, size: 0.25, color: 'white',   rotation:  0.05, tilt: 0.95 },
+  { x: -0.02, y:  0.00, size: 0.20, color: 'peach',   rotation:  0.4, tilt: 0.90 },
+];
+
+// angle: 0 = vertical hacia arriba, negativo = inclinada a la izquierda
+const LEAVES = [
+  { x: -0.06, y: 0.42, angle: -0.35, length: 0.20, width: 0.025 },
+  { x:  0.05, y: 0.42, angle:  0.30, length: 0.22, width: 0.025 },
+  { x: -0.02, y: 0.44, angle: -0.70, length: 0.16, width: 0.020 },
+  { x:  0.03, y: 0.44, angle:  0.75, length: 0.16, width: 0.020 },
+];
+
+// Tallos de relleno para que el manojo de abajo se vea tupido
+const EXTRA_STEMS = [-0.24, -0.18, -0.12, -0.07, -0.03, 0.02, 0.06, 0.1, 0.15, 0.2, 0.25]
+  .map((x, i) => ({ x, y: 0.08 + (i % 3) * 0.03 }));
+
+/* ===== 4. Utilidades ===== */
+const TAU = Math.PI * 2;
+const clamp01 = (v) => Math.min(1, Math.max(0, v));
+const easeOutCubic = (x) => 1 - Math.pow(1 - x, 3);
+const easeOutBack = (x) => {
+  const c1 = 1.70158, c3 = c1 + 1;
+  return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+};
+
+// Generador aleatorio con semilla: la misma flor siempre tiene las mismas manchas
+function createRng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Hash rápido (0..1) para decidir qué celdas parpadean en cada momento
+function hash3(x, y, z) {
+  let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(z, 1440662683)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+// Colores cuantizados a 16 niveles por canal (4096 posibles), precalculados.
+// Así agrupamos caracteres del mismo color y cambiamos fillStyle pocas veces.
+const COLOR_LUT = Array.from({ length: 4096 }, (_, k) =>
+  `rgb(${((k >> 8) & 15) * 17},${((k >> 4) & 15) * 17},${(k & 15) * 17})`
+);
+
+/* ===== 5. Dibujo del ramo (en el canvas oculto) ===== */
+function drawPetal(ctx, { angle, length, width, palette, shade, spotRng }) {
+  ctx.save();
+  ctx.rotate(angle);
+
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.bezierCurveTo(width * 1.1, -length * 0.3, width * 0.55, -length * 0.8, 0, -length);
+  ctx.bezierCurveTo(-width * 0.55, -length * 0.8, -width * 1.1, -length * 0.3, 0, 0);
+
+  const gradient = ctx.createLinearGradient(0, 0, 0, -length);
+  gradient.addColorStop(0, palette.dark);
+  gradient.addColorStop(0.2, palette.base);
+  gradient.addColorStop(0.7, palette.base);
+  gradient.addColorStop(1, palette.light);
+  ctx.fillStyle = gradient;
+  ctx.fill();
+
+  // Los pétalos de atrás se oscurecen un poco para dar profundidad
+  if (shade > 0) {
+    ctx.fillStyle = `rgba(0,0,0,${shade})`;
+    ctx.fill();
+  }
+
+  // Borde oscuro: separa visualmente un pétalo del otro en ASCII
+  ctx.strokeStyle = palette.dark;
+  ctx.lineWidth = length * 0.02;
+  ctx.stroke();
+
+  // Nervadura central
+  ctx.strokeStyle = palette.dark;
+  ctx.globalAlpha = 0.55;
+  ctx.lineWidth = length * 0.035;
+  ctx.beginPath();
+  ctx.moveTo(0, -length * 0.05);
+  ctx.lineTo(0, -length * 0.85);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Manchitas tipo lirio atigrado
+  if (spotRng) {
+    ctx.fillStyle = palette.dark;
+    for (let i = 0; i < 4; i++) {
+      const distance = length * (0.12 + spotRng() * 0.3);
+      const offset = (spotRng() - 0.5) * width * 0.6;
+      ctx.beginPath();
+      ctx.arc(offset, -distance, length * 0.03, 0, TAU);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function drawStamens(ctx, radius) {
+  ctx.lineWidth = radius * 0.025;
+  ctx.strokeStyle = '#d9e6a8';
+  for (let i = 0; i < 6; i++) {
+    const angle = i * (Math.PI / 3) + Math.PI / 6;
+    const tipX = Math.sin(angle) * radius * 0.55;
+    const tipY = -Math.cos(angle) * radius * 0.55;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(tipX, tipY);
+    ctx.stroke();
+
+    ctx.fillStyle = '#8a3d12'; // anteras (polen)
+    ctx.beginPath();
+    ctx.ellipse(tipX, tipY, radius * 0.07, radius * 0.035, angle, 0, TAU);
+    ctx.fill();
+  }
+  ctx.fillStyle = '#c9d88a';
+  ctx.beginPath();
+  ctx.arc(0, 0, radius * 0.06, 0, TAU);
+  ctx.fill();
+}
+
+function drawLily(ctx, flower) {
+  const { x, y, radius, rotation, tilt, palette, seed, bloom } = flower;
+  if (bloom <= 0.01) return;
+
+  const spotRng = palette.spots ? createRng(seed) : null;
+  const third = TAU / 3;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rotation);
+  ctx.scale(bloom, bloom * tilt); // tilt < 1 simula una flor vista en ángulo
+
+  // 3 pétalos exteriores (atrás) + 3 interiores (adelante), como un lirio real
+  for (let i = 0; i < 3; i++) {
+    drawPetal(ctx, { angle: i * third + third / 2, length: radius, width: radius * 0.24,
+      palette, shade: 0.12, spotRng });
+  }
+  for (let i = 0; i < 3; i++) {
+    drawPetal(ctx, { angle: i * third, length: radius * 0.92, width: radius * 0.3,
+      palette, shade: 0, spotRng });
+  }
+  drawStamens(ctx, radius);
+  ctx.restore();
+}
+
+function drawStem(ctx, from, tie, scale, color) {
+  // Los tallos bajan casi rectos y se juntan abajo en forma de V
+  const endX = tie.x + (from.x - tie.x) * 0.12;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = scale * 0.007;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(from.x, from.y);
+  ctx.quadraticCurveTo(from.x * 0.8 + endX * 0.2, (from.y + tie.y) / 2, endX, tie.y);
+  ctx.stroke();
+}
+
+function drawLeaf(ctx, { x, y, angle, length, width }) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+
+  const gradient = ctx.createLinearGradient(0, 0, 0, -length);
+  gradient.addColorStop(0, '#1f5a22');
+  gradient.addColorStop(1, '#6cc04f');
+  ctx.fillStyle = gradient;
+
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.quadraticCurveTo(width, -length * 0.5, 0, -length);
+  ctx.quadraticCurveTo(-width, -length * 0.5, 0, 0);
+  ctx.fill();
+  ctx.restore();
+}
+
+/* ===== 5b. Corazón difuminado de fondo =====
+ * En vez de ctx.filter = 'blur()' (Safari en iPhone no siempre lo soporta),
+ * apilamos el mismo corazón varias veces, cada vez más chico y con poca
+ * opacidad: el centro acumula brillo y los bordes quedan suaves. */
+function traceHeart(ctx, cx, cy, unit) {
+  ctx.beginPath();
+  for (let i = 0; i <= 120; i++) {
+    const a = (i / 120) * TAU;
+    // Curva paramétrica clásica del corazón
+    const x = 16 * Math.pow(Math.sin(a), 3);
+    const y = 13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a);
+    const px = cx + x * unit;
+    const py = cy - y * unit;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+
+function drawHeart(ctx, layout, t, motion) {
+  const fadeIn = clamp01((t - 0.3) / 2);
+  if (fadeIn <= 0) return;
+
+  // Latido: pequeño pulso cada ~1.4 s
+  const beat = motion > 0 ? Math.pow(0.5 + 0.5 * Math.sin(t * 4.5), 6) : 0;
+  const width = layout.scale * 1.45;
+  const unit = (width / 32) * (1 + beat * 0.03);
+  const cx = layout.cx;
+  // Los lóbulos asoman sobre las flores y la punta llega a los tallos
+  const cy = layout.cy - layout.scale * 0.40;
+
+  const { layers } = CONFIG.heart;
+  ctx.fillStyle = '#fff';
+  for (let i = 0; i < layers; i++) {
+    ctx.globalAlpha = (fadeIn * 1.6) / layers;
+    traceHeart(ctx, cx, cy, unit * (1 - i * 0.022));
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* ===== 6. Estado animado de cada elemento ===== */
+function toScreen(layout, x, y) {
+  return { x: layout.cx + x * layout.scale, y: layout.cy + y * layout.scale };
+}
+
+function getFlowerState(flower, index, t, motion, layout) {
+  // 0 = flor de abajo, 1 = flor de arriba (las de arriba se mecen más y abren después)
+  const heightFactor = (STEM_END_Y - flower.y) / (STEM_END_Y - TOP_Y);
+  const wave = Math.sin(t * 0.8 + index * 1.7) * motion;
+  const position = toScreen(layout, flower.x, flower.y);
+  const bloomDelay = CONFIG.stemGrowSeconds * heightFactor * 0.9;
+
+  return {
+    x: position.x + wave * layout.scale * 0.012 * heightFactor,
+    y: position.y,
+    radius: flower.size * layout.scale,
+    rotation: flower.rotation + wave * CONFIG.swayAmount,
+    tilt: flower.tilt,
+    palette: PALETTES[flower.color],
+    seed: index + 1,
+    bloom: easeOutBack(clamp01((t - bloomDelay) / CONFIG.bloomSeconds)),
+    stemColor: STEM_GREENS[index % STEM_GREENS.length],
+  };
+}
+
+function drawBouquet(ctx, layout, t, motion) {
+  const tie = toScreen(layout, TIE_POINT.x, TIE_POINT.y);
+  const flowers = FLOWERS.map((f, i) => getFlowerState(f, i, t, motion, layout));
+
+  // Los tallos y hojas "crecen" desde abajo: recortamos con un rectángulo que sube
+  const top = toScreen(layout, 0, TOP_Y).y;
+  const bottom = toScreen(layout, 0, STEM_END_Y).y;
+  const growth = easeOutCubic(clamp01(t / CONFIG.stemGrowSeconds));
+  const revealY = bottom - growth * (bottom - top);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, revealY, layout.width, layout.height);
+  ctx.clip();
+
+  LEAVES.forEach((leaf, i) => {
+    const base = toScreen(layout, leaf.x, leaf.y);
+    drawLeaf(ctx, {
+      x: base.x,
+      y: base.y,
+      angle: leaf.angle + Math.sin(t * 0.6 + i) * 0.03 * motion,
+      length: leaf.length * layout.scale,
+      width: leaf.width * layout.scale,
+    });
+  });
+  EXTRA_STEMS.forEach((stem, i) => {
+    const from = toScreen(layout, stem.x, stem.y);
+    drawStem(ctx, from, tie, layout.scale, STEM_GREENS[i % STEM_GREENS.length]);
+  });
+  flowers.forEach((flower) => drawStem(ctx, flower, tie, layout.scale, flower.stemColor));
+  ctx.restore();
+
+  flowers.forEach((flower) => drawLily(ctx, flower));
+}
+
+/* ===== 7. Conversión a ASCII (canvas visible) ===== */
+function renderAscii(ctx, pixels, heartPixels, grid, frameTick, motion) {
+  const ramp = CONFIG.charRamp;
+  const lastLevel = ramp.length - 1;
+  const buckets = new Map(); // colorKey -> [col, row, level, col, row, level, ...]
+
+  for (let row = 0; row < grid.rows; row++) {
+    for (let col = 0; col < grid.cols; col++) {
+      const i = (row * grid.cols + col) * 4;
+      const alpha = pixels[i + 3];
+      if (alpha < 20) {
+        addHeartCell(buckets, heartPixels[i + 3] / 255, col, row, frameTick, motion);
+        continue;
+      }
+
+      const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+      // Usamos el canal más brillante (no la luminancia) para que el rojo
+      // oscuro también se vea "lleno" de caracteres.
+      // Potencia < 1 empuja hacia caracteres densos (#%@), como en la foto
+      const value = Math.pow((Math.max(r, g, b) / 255) * (alpha / 255), 0.6);
+      let level = Math.max(1, Math.round(value * lastLevel));
+
+      if (motion > 0 && hash3(col, row, frameTick) < CONFIG.flickerChance) {
+        level += hash3(row, col, frameTick) < 0.5 ? -1 : 1;
+        level = Math.min(lastLevel, Math.max(1, level));
+      }
+
+      pushCell(buckets, r * CONFIG.colorBoost, g * CONFIG.colorBoost, b * CONFIG.colorBoost, col, row, level);
+    }
+  }
+
+  for (const [colorKey, cells] of buckets) {
+    ctx.fillStyle = COLOR_LUT[colorKey];
+    for (let k = 0; k < cells.length; k += 3) {
+      ctx.fillText(ramp[cells[k + 2]], cells[k] * grid.cellW, cells[k + 1] * grid.cellH);
+    }
+  }
+}
+
+// Agrupa la celda por color cuantizado (ver COLOR_LUT)
+function pushCell(buckets, r, g, b, col, row, level) {
+  const q = (c) => Math.min(15, Math.max(0, Math.round(c / 17)));
+  const colorKey = (q(r) << 8) | (q(g) << 4) | q(b);
+  let bucket = buckets.get(colorKey);
+  if (!bucket) { bucket = []; buckets.set(colorKey, bucket); }
+  bucket.push(col, row, level);
+}
+
+// Celda del corazón: color y densidad bajan hacia los bordes
+function addHeartCell(buckets, intensity, col, row, frameTick, motion) {
+  if (intensity < 0.04) return;
+  const { rgb, brightness, maxLevel } = CONFIG.heart;
+  let level = Math.max(1, Math.round(intensity * maxLevel));
+  // Parpadeo muy suave para que el fondo también "respire"
+  if (motion > 0 && hash3(col, row, frameTick + 999) < 0.05) level = Math.max(1, level - 1);
+  const k = brightness * (0.35 + 0.65 * intensity);
+  pushCell(buckets, rgb[0] * k, rgb[1] * k, rgb[2] * k, col, row, level);
+}
+
+function createStars(grid) {
+  const count = Math.floor(grid.cols * grid.rows * CONFIG.starDensity);
+  return Array.from({ length: count }, () => ({
+    col: Math.floor(Math.random() * grid.cols),
+    row: Math.floor(Math.random() * grid.rows),
+    phase: Math.random() * TAU,
+    speed: 0.5 + Math.random() * 1.5,
+    char: Math.random() < 0.8 ? '.' : '*',
+  }));
+}
+
+function drawStars(ctx, stars, pixels, heartPixels, grid, t, motion) {
+  for (const star of stars) {
+    const index = (star.row * grid.cols + star.col) * 4 + 3;
+    if (pixels[index] > 20 || heartPixels[index] > 10) continue; // no tapar ramo ni corazón
+
+    const twinkle = motion > 0 ? 0.5 + 0.5 * Math.sin(t * star.speed + star.phase) : 0.7;
+    ctx.fillStyle = `rgba(255,255,255,${0.25 + twinkle * 0.6})`;
+    ctx.fillText(star.char, star.col * grid.cellW, star.row * grid.cellH);
+  }
+}
+
+/* ===== 8. Ciclo de vida de la app ===== */
+const canvas = document.getElementById('ascii');
+const ctx = canvas.getContext('2d');
+const sceneCanvas = document.createElement('canvas');
+const sceneCtx = sceneCanvas.getContext('2d', { willReadFrequently: true });
+const heartCanvas = document.createElement('canvas'); // capa separada para el fondo
+const heartCtx = heartCanvas.getContext('2d', { willReadFrequently: true });
+const messageEl = document.getElementById('message');
+
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const MOTION = reducedMotion ? 0 : 1;
+
+let grid, layout, stars;
+let startTime = performance.now();
+let lastFrameTime = 0;
+
+function setupFont(fontSize) {
+  ctx.font = `${fontSize}px "Courier New", Courier, monospace`;
+  ctx.textBaseline = 'top';
+}
+
+function createGrid() {
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const fontSize = Math.round(Math.min(8, Math.max(5, Math.min(width, height) / 150)));
+
+  canvas.width = Math.floor(width * dpr);
+  canvas.height = Math.floor(height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); // cambiar el tamaño resetea el contexto
+  setupFont(fontSize);
+
+  const cellW = ctx.measureText('M').width;
+  const cellH = fontSize;
+  const cols = Math.ceil(width / cellW);
+  const rows = Math.ceil(height / cellH);
+
+  sceneCanvas.width = cols;   // 1 píxel del canvas oculto = 1 carácter
+  sceneCanvas.height = rows;
+  heartCanvas.width = cols;
+  heartCanvas.height = rows;
+
+  return { width, height, cols, rows, cellW, cellH };
+}
+
+function createLayout(width, height) {
+  // El ramo mide ~1 de ancho y ~1.45 de alto en unidades normalizadas
+  // 0.62 * ancho: así el corazón de fondo (1.45 * scale) entra completo en celular
+  const scale = Math.min(width * 0.62, height / 1.55);
+  return { width, height, scale, cx: width / 2, cy: height / 2 + scale * 0.24 };
+}
+
+function handleResize() {
+  grid = createGrid();
+  layout = createLayout(grid.width, grid.height);
+  stars = createStars(grid);
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - lastFrameTime < 1000 / CONFIG.fps) return;
+  lastFrameTime = now;
+
+  const t = reducedMotion ? 60 : (now - startTime) / 1000;
+
+  // 1) Escena "real" en baja resolución
+  sceneCtx.setTransform(1, 0, 0, 1, 0, 0);
+  sceneCtx.clearRect(0, 0, grid.cols, grid.rows);
+  sceneCtx.setTransform(grid.cols / grid.width, 0, 0, grid.rows / grid.height, 0, 0);
+  drawBouquet(sceneCtx, layout, t, MOTION);
+  const pixels = sceneCtx.getImageData(0, 0, grid.cols, grid.rows).data;
+
+  heartCtx.setTransform(1, 0, 0, 1, 0, 0);
+  heartCtx.clearRect(0, 0, grid.cols, grid.rows);
+  heartCtx.setTransform(grid.cols / grid.width, 0, 0, grid.rows / grid.height, 0, 0);
+  drawHeart(heartCtx, layout, t, MOTION);
+  const heartPixels = heartCtx.getImageData(0, 0, grid.cols, grid.rows).data;
+
+  // 2) Pintar estrellas + ramo como texto
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, grid.width, grid.height);
+  drawStars(ctx, stars, pixels, heartPixels, grid, t, MOTION);
+  renderAscii(ctx, pixels, heartPixels, grid, Math.floor(t * 8), MOTION);
+
+  const introDone = t > CONFIG.stemGrowSeconds + CONFIG.bloomSeconds + 0.8;
+  messageEl.classList.toggle('visible', introDone && messageEl.textContent !== '');
+}
+
+function init() {
+  // Mensaje opcional: index.html?msg=Para%20ti
+  // textContent (no innerHTML) evita que alguien inyecte HTML por la URL
+  messageEl.textContent = new URLSearchParams(location.search).get('msg') || '';
+
+  handleResize();
+  window.addEventListener('resize', handleResize);
+  canvas.addEventListener('click', () => { startTime = performance.now(); }); // repetir animación
+  requestAnimationFrame(frame);
+}
+
+init();
+</script>
+</body>
+</html>
